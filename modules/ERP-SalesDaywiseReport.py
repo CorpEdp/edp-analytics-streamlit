@@ -241,6 +241,13 @@ def extract_branch_code(branch_value):
     return branch_str[:2] if len(branch_str) >= 2 else branch_str
 
 
+def is_ecom_location(branch_value):
+    if pd.isna(branch_value):
+        return False
+
+    return "ECOM" in re.findall(r"[A-Z0-9]+", str(branch_value).upper())
+
+
 # ============================================================
 # FILL BLANK BRANCHES
 # ============================================================
@@ -1826,7 +1833,8 @@ def process_data_cached(
     item_col,
     fill_blanks,
     doc_no_col=None,
-    month_filter="All"  # NEW
+    month_filter="All",  # NEW
+    skip_ecom_location=False
 ):
     return process_data(
         df,
@@ -1840,7 +1848,8 @@ def process_data_cached(
         item_col,
         fill_blanks,
         doc_no_col,
-        month_filter  # NEW
+        month_filter,  # NEW
+        skip_ecom_location
     )
 
 
@@ -1856,7 +1865,8 @@ def process_data(
     item_col,
     fill_blanks,
     doc_no_col=None,
-    month_filter="All"  # NEW
+    month_filter="All",  # NEW
+    skip_ecom_location=False
 ):
 
     # ========================================================
@@ -1896,6 +1906,12 @@ def process_data(
 
     if fill_blanks:
         df_clean, filled_count = fill_blank_branches(df_clean, branch_col)
+
+    if skip_ecom_location:
+        ecom_rows = df_clean[branch_col].map(is_ecom_location)
+        skipped_ecom_count = int(ecom_rows.sum())
+        df_clean = df_clean.loc[~ecom_rows].copy()
+        st.info(f"📊 ECOM location skipped: {skipped_ecom_count} rows removed")
 
     # ========================================================
     # DATE
@@ -2661,6 +2677,19 @@ if uploaded_file is not None:
                 index=idx(guess["branch"])
             )
 
+            skip_ecom_location = False
+            if df[branch_col].map(is_ecom_location).any():
+                skip_ecom_location = (
+                    st.radio(
+                        "Do you want to skip the ECOM location?",
+                        ["Yes", "No"],
+                        index=1,
+                        horizontal=True,
+                        key="skip_ecom_location",
+                    )
+                    == "Yes"
+                )
+
         with col3:
             label_col = st.selectbox(
                 "🏷️ Label Location Column (for detection)",
@@ -2877,7 +2906,8 @@ if uploaded_file is not None:
                         item_col,
                         fill_blanks,
                         doc_no_col,
-                        month_filter  # NEW
+                        month_filter,  # NEW
+                        skip_ecom_location
                     )
 
                     st.session_state["results"] = results
