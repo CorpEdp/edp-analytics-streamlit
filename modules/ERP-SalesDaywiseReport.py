@@ -241,11 +241,22 @@ def extract_branch_code(branch_value):
     return branch_str[:2] if len(branch_str) >= 2 else branch_str
 
 
-def is_ecom_location(branch_value):
+def is_ecom_branch(branch_value):
     if pd.isna(branch_value):
         return False
 
-    return "ECOM" in re.findall(r"[A-Z0-9]+", str(branch_value).upper())
+    return " ".join(str(branch_value).upper().split()) == "ECOM BRANCH"
+
+
+def normalize_label_location(value):
+    if pd.isna(value):
+        return ""
+
+    return str(value).strip().casefold()
+
+
+def reset_ecom_skip_decision():
+    st.session_state["ecom_skip_decision"] = None
 
 
 # ============================================================
@@ -1834,7 +1845,7 @@ def process_data_cached(
     fill_blanks,
     doc_no_col=None,
     month_filter="All",  # NEW
-    skip_ecom_location=False
+    skip_ecom_label_location=None
 ):
     return process_data(
         df,
@@ -1849,7 +1860,7 @@ def process_data_cached(
         fill_blanks,
         doc_no_col,
         month_filter,  # NEW
-        skip_ecom_location
+        skip_ecom_label_location
     )
 
 
@@ -1866,7 +1877,7 @@ def process_data(
     fill_blanks,
     doc_no_col=None,
     month_filter="All",  # NEW
-    skip_ecom_location=False
+    skip_ecom_label_location=None
 ):
 
     # ========================================================
@@ -1906,12 +1917,6 @@ def process_data(
 
     if fill_blanks:
         df_clean, filled_count = fill_blank_branches(df_clean, branch_col)
-
-    if skip_ecom_location:
-        ecom_rows = df_clean[branch_col].map(is_ecom_location)
-        skipped_ecom_count = int(ecom_rows.sum())
-        df_clean = df_clean.loc[~ecom_rows].copy()
-        st.info(f"📊 ECOM location skipped: {skipped_ecom_count} rows removed")
 
     # ========================================================
     # DATE
@@ -2026,18 +2031,38 @@ def process_data(
 
     before_filter = len(df_clean)
 
-    df_filtered = df_clean[
-        ~df_clean["Item"].isin(["Skip", "Unknown"])
-    ].copy()
+    ecom_rows = df_clean[branch_col].map(is_ecom_branch)
+    general_skip_rows = (
+        ~ecom_rows & df_clean["Item"].isin(["Skip", "Unknown"])
+    )
+    selected_ecom_skip_rows = pd.Series(False, index=df_clean.index)
+    if skip_ecom_label_location is not None:
+        selected_location = normalize_label_location(
+            skip_ecom_label_location
+        )
+        selected_ecom_skip_rows = (
+            ecom_rows
+            & df_clean[label_col].map(normalize_label_location).eq(selected_location)
+        )
+
+    rows_to_skip = general_skip_rows | selected_ecom_skip_rows
+    df_filtered = df_clean.loc[~rows_to_skip].copy()
+    df_reported = df_clean.loc[~selected_ecom_skip_rows].copy()
 
     after_filter = len(df_filtered)
 
     removed_count = before_filter - after_filter
-    st.info(f"📊 After filtering (removed Skip/Unknown): {after_filter} rows (removed {removed_count} rows)")
+    general_removed_count = int(general_skip_rows.sum())
+    ecom_removed_count = int(selected_ecom_skip_rows.sum())
+    st.info(
+        f"📊 After filtering: {after_filter} rows "
+        f"(removed {general_removed_count} non-ECOM Skip/Unknown rows "
+        f"and {ecom_removed_count} selected ECOM Label Location rows)"
+    )
 
     if removed_count > 0:
-        removed = df_clean[df_clean["Item"].isin(["Skip", "Unknown"])]
-        with st.expander(f"⚠️ {removed_count} rows were removed (Skip/Unknown) - Click to view"):
+        removed = df_clean.loc[rows_to_skip]
+        with st.expander(f"⚠️ {removed_count} rows were removed by the selected filters - Click to view"):
             st.write(removed[[branch_col, label_col, "Item"]].head(20))
 
     if len(df_filtered) == 0:
@@ -2276,12 +2301,12 @@ def process_data(
     # DETECTION STATISTICS
     # ========================================================
 
-    detection_stats = df_clean["Item"].value_counts()
+    detection_stats = df_reported["Item"].value_counts()
     stats_data = []
 
     for cat in ["Gold", "Silver", "Diamond", "Platinum", "Skip", "Unknown"]:
         count = detection_stats.get(cat, 0)
-        pct = count / len(df_clean) * 100 if len(df_clean) > 0 else 0
+        pct = count / len(df_reported) * 100 if len(df_reported) > 0 else 0
         stats_data.append({
             "Category": cat,
             "Count": count,
@@ -2295,7 +2320,7 @@ def process_data(
     # ========================================================
 
     branch_mapping = (
-        df_clean.groupby(branch_col)["Branch_Code"]
+        df_reported.groupby(branch_col)["Branch_Code"]
         .first()
         .reset_index()
     )
@@ -2304,7 +2329,7 @@ def process_data(
     # UNKNOWN DATA
     # ========================================================
 
-    unknown_data = df_clean[df_clean["Item"] == "Unknown"][
+    unknown_data = df_reported[df_reported["Item"] == "Unknown"][
         [branch_col, label_col, "Item"]
     ].head(20)
 
@@ -2422,7 +2447,7 @@ def process_data(
     # SAMPLE DATA
     # ========================================================
 
-    sample_data = df_clean[
+    sample_data = df_reported[
         [branch_col, label_col, "Branch_Code", "Item"]
     ].head(10)
 
@@ -2613,6 +2638,8 @@ if uploaded_file is not None:
             st.session_state["_last_uploaded_name"] = uploaded_file.name
             st.session_state["report_generated"] = False
             st.session_state.pop("results", None)
+            st.session_state.pop("ecom_label_location", None)
+            st.session_state.pop("ecom_skip_decision", None)
 
         # ====================================================
         # RAW DATA
@@ -2676,19 +2703,6 @@ if uploaded_file is not None:
                 cols_list,
                 index=idx(guess["branch"])
             )
-
-            skip_ecom_location = False
-            if df[branch_col].map(is_ecom_location).any():
-                skip_ecom_location = (
-                    st.radio(
-                        "Do you want to skip the ECOM location?",
-                        ["Yes", "No"],
-                        index=1,
-                        horizontal=True,
-                        key="skip_ecom_location",
-                    )
-                    == "Yes"
-                )
 
         with col3:
             label_col = st.selectbox(
@@ -2842,6 +2856,44 @@ if uploaded_file is not None:
         )
 
         # ====================================================
+        # ECOM LABEL LOCATION FILTER
+        # ====================================================
+
+        ecom_skip_label_location = None
+        ecom_branch_data = df
+        if fill_blanks:
+            ecom_branch_data, _ = fill_blank_branches(df, branch_col)
+
+        ecom_branch_rows = ecom_branch_data[branch_col].map(is_ecom_branch)
+        ecom_skip_decision = None
+        if ecom_branch_rows.any():
+            ecom_label_locations = (
+                ecom_branch_data.loc[ecom_branch_rows, label_col]
+                .astype("string")
+                .fillna("")
+                .str.strip()
+                .drop_duplicates()
+                .tolist()
+            )
+
+            st.markdown("#### 🛍️ ECOM Label Location")
+            selected_ecom_location = st.selectbox(
+                "Select the ECOM Label Location",
+                ecom_label_locations,
+                format_func=lambda location: location or "(blank)",
+                key="ecom_label_location",
+                on_change=reset_ecom_skip_decision,
+            )
+            ecom_skip_decision = st.segmented_control(
+                "Do you want to skip this ECOM Label Location?",
+                ["Yes", "No"],
+                default=None,
+                key="ecom_skip_decision",
+            )
+            if ecom_skip_decision == "Yes":
+                ecom_skip_label_location = selected_ecom_location
+
+        # ====================================================
         # SHOW LOGIC
         # ====================================================
 
@@ -2887,7 +2939,8 @@ if uploaded_file is not None:
         if st.button(
             "🚀 Generate Branch-wise Report",
             type="primary",
-            use_container_width=True
+            use_container_width=True,
+            disabled=ecom_branch_rows.any() and ecom_skip_decision is None,
         ):
 
             with st.spinner("Analyzing and generating reports..."):
@@ -2907,7 +2960,7 @@ if uploaded_file is not None:
                         fill_blanks,
                         doc_no_col,
                         month_filter,  # NEW
-                        skip_ecom_location
+                        ecom_skip_label_location
                     )
 
                     st.session_state["results"] = results
